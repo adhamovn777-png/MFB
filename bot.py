@@ -15,6 +15,7 @@ import hmac
 import logging
 import os
 import re
+import time
 from datetime import datetime
 
 import keepalive
@@ -242,7 +243,12 @@ HODIM_LAVOZIMLARI = [h["lavozim"] for h in HODIMLAR]
 # Xodim ro'yxatdan o'tishi uchun parol (hozircha hammaga bir xil: 11111).
 # Keyinroq har bir xodimga alohida parol berish mumkin.
 HODIM_PAROLI = os.environ.get("HODIM_PAROLI", "11111")
-MAX_PAROL_URINISH = 3
+BOT_VERSION = "2026-12-10 start-reentry"   # Render'da qaysi kod ishlayotganini bilish uchun (/versiya)
+MAX_PAROL_URINISH = 3      # bitta kirishdagi urinishlar
+MAX_UMUMIY_XATO = 5        # shu miqdordagi xatodan keyin vaqtincha bloklanadi
+PAROL_BLOK_DAQIQA = 15
+MAX_MUROJAAT_UZUNLIGI = 3000   # Telegram limiti 4096; hodimga boradigan sarlavha ham sig'ishi kerak
+MAX_ISM_UZUNLIGI = 100
 
 BOGLANISH_TUGMASI = "\u2705 Ha, bog'lanish"
 ORQAGA_TUGMASI = "\u274C Yo'q, boshqa hodim tanlash"
@@ -277,6 +283,10 @@ TELEFON_REGEX = re.compile(r"^\+?\d{9,13}$")
 # Uy raqami: faqat raqamlar (kerak bo'lsa "12A" kabi bitta harf ham
 # qo'shilishi mumkin bo'lsin desangiz pastdagi regexni o'zgartiring).
 UY_RAQAMI_REGEX = re.compile(r"^\d{1,5}$")
+
+
+NEW_TEXT = filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND
+NEW_CONTACT = filters.UpdateType.MESSAGE & filters.CONTACT
 
 
 def build_keyboard(items, columns=2):
@@ -347,23 +357,64 @@ def hodim_topish(lavozim):
     return None
 
 
-def save_to_csv(row: dict):
-    file_exists = os.path.isfile(DATA_FILE)
-    with open(DATA_FILE, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "sana",
-                "user_id",
-                "username",
-                "ism_familiya",
-                "telefon",
-                "mahalla",
-                "kocha",
-                "uy_raqami",
-                "hodim_lavozimi",
-            ],
+CSV_USTUNLAR = [
+    "sana", "user_id", "username", "ism_familiya", "telefon",
+    "mahalla", "kocha", "uy_raqami", "hodim_lavozimi",
+]
+# Excel (o'zbek/rus mintaqa sozlamalarida) ustunlarni vergul emas, nuqtali
+# vergul bilan ajratadi. utf-8-sig (BOM) esa ʻ kabi belgilar buzilmasligi uchun.
+CSV_AJRATGICH = ";"
+CSV_KODLASH = "utf-8-sig"
+
+
+def _csv_xavfsiz(qiymat):
+    """Excel'da formula bo'lib ketmasligi uchun =, +, -, @ bilan boshlanuvchi
+    erkin matnning oldiga ' qo'yiladi."""
+    if isinstance(qiymat, str) and qiymat[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + qiymat
+    return qiymat
+
+
+def _telefon_matn(t):
+    """Excel uzun raqamni 9,989E+11 ga aylantirmasligi uchun telefon
+    bo'shliqlar bilan yoziladi: +998 90 055 03 25."""
+    d = re.sub(r"\D", "", t or "")
+    if not d:
+        return ""
+    if len(d) == 12 and d.startswith("998"):
+        return f"+{d[:3]} {d[3:5]} {d[5:8]} {d[8:10]} {d[10:]}"
+    return f"+{d[:3]} {d[3:]}"
+
+
+def _csv_eskisini_yangilash():
+    """Eski (vergulli, BOM'siz) fayl bo'lsa, yangi ko'rinishga o'tkazadi."""
+    if not os.path.isfile(DATA_FILE):
+        return
+    with open(DATA_FILE, encoding=CSV_KODLASH, newline="") as f:
+        birinchi = f.readline()
+    if CSV_AJRATGICH in birinchi or "," not in birinchi:
+        return
+    with open(DATA_FILE, encoding=CSV_KODLASH, newline="") as f:
+        qatorlar = list(csv.DictReader(f))
+    with open(DATA_FILE, "w", encoding=CSV_KODLASH, newline="") as f:
+        yozuvchi = csv.DictWriter(
+            f, fieldnames=CSV_USTUNLAR, delimiter=CSV_AJRATGICH, extrasaction="ignore"
         )
+        yozuvchi.writeheader()
+        for q in qatorlar:
+            q["telefon"] = _telefon_matn(q.get("telefon"))
+            yozuvchi.writerow(q)
+
+
+def save_to_csv(row: dict):
+    row = dict(row)
+    row["ism_familiya"] = _csv_xavfsiz(row.get("ism_familiya"))
+    row["kocha"] = _csv_xavfsiz(row.get("kocha"))
+    row["telefon"] = _telefon_matn(row.get("telefon"))
+    _csv_eskisini_yangilash()
+    file_exists = os.path.isfile(DATA_FILE)
+    with open(DATA_FILE, "a", newline="", encoding=CSV_KODLASH) as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_USTUNLAR, delimiter=CSV_AJRATGICH)
         if not file_exists:
             writer.writeheader()
         writer.writerow(row)
@@ -483,9 +534,30 @@ async def hodim_ism_sorash(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return HODIM_PAROL
 
 
+def _blok_qoldi(context, user_id) -> int:
+    """Foydalanuvchi parol kiritishdan bloklangan bo'lsa, qolgan soniyalar."""
+    holat = context.bot_data.get("parol_xatolar", {}).get(user_id)
+    if holat and holat.get("blok", 0) > time.time():
+        return int(holat["blok"] - time.time()) + 1
+    return 0
+
+
+def _xato_yozish(context, user_id) -> bool:
+    """Xatoni hisoblaydi. Limitga yetsa blok qo'yadi va True qaytaradi."""
+    d = context.bot_data.setdefault("parol_xatolar", {})
+    holat = d.setdefault(user_id, {"soni": 0, "blok": 0})
+    holat["soni"] += 1
+    if holat["soni"] >= MAX_UMUMIY_XATO:
+        holat["soni"] = 0
+        holat["blok"] = time.time() + PAROL_BLOK_DAQIQA * 60
+        return True
+    return False
+
+
 async def hodim_parol(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """3-qadam: parol tekshiriladi (3 ta urinish)."""
     kiritilgan = (update.message.text or "").strip()
+    uid = update.effective_user.id
 
     # Parol chatda ko'rinib qolmasligi uchun xabarni o'chirib qo'yamiz
     try:
@@ -493,7 +565,19 @@ async def hodim_parol(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     except Exception:
         pass
 
+    qoldi_blok = _blok_qoldi(context, uid)
+    if qoldi_blok:
+        context.user_data.clear()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="\u26D4 Juda ko'p noto'g'ri urinish. "
+            f"Iltimos, {qoldi_blok // 60 + 1} daqiqadan keyin qayta urinib ko'ring.",
+            reply_markup=_rol_klaviaturasi(),
+        )
+        return ROL_TANLASH
+
     if hmac.compare_digest(kiritilgan.encode("utf-8"), HODIM_PAROLI.encode("utf-8")):
+        context.bot_data.get("parol_xatolar", {}).pop(uid, None)
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text="\u2705 Parol to'g'ri.\n\nEndi telefon raqamingizni yuboring "
@@ -501,6 +585,16 @@ async def hodim_parol(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             reply_markup=_telefon_klaviaturasi(),
         )
         return HODIM_TELEFON
+
+    if _xato_yozish(context, uid):
+        context.user_data.clear()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"\u26D4 Juda ko'p noto'g'ri urinish. {PAROL_BLOK_DAQIQA} daqiqadan "
+            "keyin qayta urinib ko'ring.",
+            reply_markup=_rol_klaviaturasi(),
+        )
+        return ROL_TANLASH
 
     urinish = context.user_data.get("parol_urinish", 0) + 1
     context.user_data["parol_urinish"] = urinish
@@ -566,7 +660,14 @@ async def hodim_telefon(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 
 async def ism_familiya(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["ism_familiya"] = update.message.text.strip()
+    ism = update.message.text.strip()
+    if not ism or len(ism) > MAX_ISM_UZUNLIGI:
+        await update.message.reply_text(
+            f"\u274C Ism-familiya 1 dan {MAX_ISM_UZUNLIGI} belgigacha bo'lishi kerak. "
+            "Iltimos, qayta kiriting:"
+        )
+        return ISM_FAMILIYA
+    context.user_data["ism_familiya"] = ism
 
     telefon_tugma = KeyboardButton(
         "\U0001F4DE Telefon raqamimni yuborish", request_contact=True
@@ -658,8 +759,8 @@ async def kocha_nomi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             )
             return KOCHA_NOMI
     else:
-        if not matn:
-            await update.message.reply_text("Iltimos, ko'cha nomini kiriting:")
+        if not matn or len(matn) > MAX_ISM_UZUNLIGI:
+            await update.message.reply_text("Iltimos, ko'cha nomini kiriting (100 belgigacha):")
             return KOCHA_NOMI
         tanlangan = matn
 
@@ -795,6 +896,19 @@ async def murojaat_matni(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     matn = update.message.text
     hodim = context.user_data.get("hodim")
 
+    # Tasdiq tugmasi qayta bosilsa, u murojaat matni bo'lib ketmasin
+    if matn.strip() in (BOGLANISH_TUGMASI, ORQAGA_TUGMASI):
+        await update.message.reply_text("Iltimos, murojaatingiz matnini yozing:")
+        return MUROJAAT_MATNI
+
+    if len(matn) > MAX_MUROJAAT_UZUNLIGI:
+        await update.message.reply_text(
+            f"\u274C Murojaat matni juda uzun ({len(matn)} belgi). "
+            f"{MAX_MUROJAAT_UZUNLIGI} belgidan oshmasligi kerak. "
+            "Iltimos, qisqartirib qayta yuboring:"
+        )
+        return MUROJAAT_MATNI
+
     if not hodim or not hodim.get("chat_id"):
         await update.message.reply_text(
             "\u26A0\uFE0F Hozircha bu hodim ulanmagan. "
@@ -819,7 +933,10 @@ async def murojaat_matni(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"\U0001F4DE Telefon: {telefon_raqami}\n"
         f"\U0001F517 Username: {'@' + user.username if user.username else '-'}\n\n"
         f"\U0001F4AC Murojaat matni:\n{matn}\n\n"
-        "\u2139\uFE0F Javob berish uchun shu xabarga \"Reply\" qiling."
+        "\u2139\uFE0F Javob berish uchun shu xabarga \"Reply\" qiling.\n"
+        # Oxirgi qator botning o'zi yozadi: bot qayta ishga tushsa ham
+        # javobni kimga qaytarishni shu qatordan bilib olamiz.
+        f"\U0001F194 {update.effective_chat.id}"
     )
 
     try:
@@ -827,8 +944,7 @@ async def murojaat_matni(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             chat_id=hodim["chat_id"], text=xabar
         )
         # Hodim shu xabarga "Reply" qilganda javobni to'g'ri foydalanuvchiga
-        # qaytarish uchun (hodim_chat_id, xabar_id) juftligini foydalanuvchi
-        # chat ID'siga bog'lab qo'yamiz.
+        # qaytarish uchun (hodim_chat_id, xabar_id) juftligini saqlaymiz.
         kalit = (yuborilgan.chat_id, yuborilgan.message_id)
         context.bot_data.setdefault("murojaat_xabarlari", {})[
             kalit
@@ -837,6 +953,24 @@ async def murojaat_matni(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         logger.error(
             "Hodimga (%s) xabar yuborishda xatolik: %s", hodim["lavozim"], e
         )
+        # Murojaat yo'qolib ketmasligi uchun adminga nusxa yuboramiz
+        if ADMIN_CHAT_ID:
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text="\u26A0\uFE0F YETKAZILMAGAN MUROJAAT "
+                    f"({hodim['lavozim']}: {e})\n\n"
+                    + xabar[:3800],
+                )
+            except Exception as e2:
+                logger.error("Adminga ham yuborib bo'lmadi: %s", e2)
+        await update.message.reply_text(
+            "\u274C Murojaatingizni hodimga yetkazib bo'lmadi.\n"
+            "Iltimos, keyinroq qayta urinib ko'ring yoki hodim bilan "
+            f"to'g'ridan-to'g'ri bog'laning: {hodim['telefon']}"
+        )
+        context.user_data.clear()
+        return ConversationHandler.END
 
     await update.message.reply_text(
         "\u2705 Murojaatingiz yuborildi. Tez orada siz bilan bog'lanishadi."
@@ -860,6 +994,20 @@ async def hodim_javobi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     kalit = (update.effective_chat.id, reply_to.message_id)
     user_chat_id = mapping.get(kalit)
     if not user_chat_id:
+        # Bot qayta ishga tushgan bo'lishi mumkin: murojaatchi ID'si botning
+        # o'z xabari oxirida yozilgan. Faqat BOT yuborgan xabarga ishonamiz.
+        if reply_to.from_user and reply_to.from_user.id == context.bot.id and reply_to.text:
+            m = re.search(r"\U0001F194 (\d+)\s*$", reply_to.text)
+            if m:
+                user_chat_id = int(m.group(1))
+    if not user_chat_id:
+        return
+
+    if not update.message.text:
+        await update.message.reply_text(
+            "\u26A0\uFE0F Hozircha faqat matnli javob yuborish mumkin. "
+            "Iltimos, javobingizni matn bilan yozing."
+        )
         return
 
     try:
@@ -882,6 +1030,17 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         reply_markup=ReplyKeyboardRemove(),
     )
     return ConversationHandler.END
+
+
+async def versiya(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(f"Bot versiyasi: {BOT_VERSION}")
+
+
+async def nomaqbul(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Suhbat davomida matn o'rniga rasm/stiker va h.k. yuborilsa."""
+    await update.message.reply_text(
+        "Iltimos, savolga matn bilan javob bering. Bekor qilish: /cancel"
+    )
 
 
 async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -915,44 +1074,48 @@ def main() -> None:
 
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
+        allow_reentry=True,
         states={
-            ROL_TANLASH: [MessageHandler(filters.TEXT & ~filters.COMMAND, rol_tanlash)],
+            ROL_TANLASH: [MessageHandler(NEW_TEXT, rol_tanlash)],
             HODIM_ISM_SORASH: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_ism_sorash)
+                MessageHandler(NEW_TEXT, hodim_ism_sorash)
             ],
             HODIM_PAROL: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_parol)
+                MessageHandler(NEW_TEXT, hodim_parol)
             ],
             HODIM_TELEFON: [
-                MessageHandler(filters.CONTACT, hodim_telefon),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_telefon),
+                MessageHandler(NEW_CONTACT, hodim_telefon),
+                MessageHandler(NEW_TEXT, hodim_telefon),
             ],
             HODIM_MAHALLA: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_mahalla)
+                MessageHandler(NEW_TEXT, hodim_mahalla)
             ],
-            ISM_FAMILIYA: [MessageHandler(filters.TEXT & ~filters.COMMAND, ism_familiya)],
+            ISM_FAMILIYA: [MessageHandler(NEW_TEXT, ism_familiya)],
             TELEFON: [
-                MessageHandler(filters.CONTACT, telefon),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, telefon),
+                MessageHandler(NEW_CONTACT, telefon),
+                MessageHandler(NEW_TEXT, telefon),
             ],
             MAHALLA_TANLASH: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, mahalla_tanlash)
+                MessageHandler(NEW_TEXT, mahalla_tanlash)
             ],
             KOCHA_NOMI: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, kocha_nomi)
+                MessageHandler(NEW_TEXT, kocha_nomi)
             ],
-            UY_RAQAMI: [MessageHandler(filters.TEXT & ~filters.COMMAND, uy_raqami)],
+            UY_RAQAMI: [MessageHandler(NEW_TEXT, uy_raqami)],
             HODIM_TANLASH: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_tanlash)
+                MessageHandler(NEW_TEXT, hodim_tanlash)
             ],
             HODIM_TASDIQ: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, hodim_tasdiq)
+                MessageHandler(NEW_TEXT, hodim_tasdiq)
             ],
             MUROJAAT_MATNI: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, murojaat_matni)
+                MessageHandler(NEW_TEXT, murojaat_matni)
             ],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            MessageHandler(filters.UpdateType.MESSAGE & ~filters.COMMAND, nomaqbul),
+        ],
     )
 
     application.add_handler(conv_handler)
@@ -964,11 +1127,12 @@ def main() -> None:
     # handler oldindan belgilangan chat ro'yxatiga bog'lanmaydi — har
     # qanday "Reply" xabarni tekshiradi va faqat haqiqiy murojaatga mos
     # kelsagina javob yuboradi.
-    application.add_handler(MessageHandler(filters.REPLY, hodim_javobi))
+    application.add_handler(CommandHandler("versiya", versiya))
+    application.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.REPLY, hodim_javobi))
 
-    application.add_handler(MessageHandler(filters.ALL, unknown))
+    application.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ALL, unknown))
 
-    logger.info("Bot ishga tushmoqda...")
+    logger.info("Bot ishga tushmoqda... (versiya: %s)", BOT_VERSION)
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
